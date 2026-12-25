@@ -1,6 +1,6 @@
 import { readFile } from 'fs/promises';
 
-import { dirJoin } from './util.js';
+import { dirJoin, escapeSqlString } from './util.js';
 import { Dbo } from '../dbo.js';
 
 /**
@@ -22,7 +22,7 @@ class DboView extends Dbo {
         let res = {safedrop: [], main: []};
         if (oldObj && oldObj.schema && oldObj.name) res.safedrop.push(`drop view if exists ${oldObj.schema}.${oldObj.name};`);
         res.main.push(`create or replace view ${newObj.schema}.${newObj.name} as ${newObj.body}`);
-        if (newObj.description) res.main.push(`comment on ${newObj.schema}.${newObj.name} is '${newObj.description}';`);
+        if (newObj.description) res.main.push(`comment on ${newObj.schema}.${newObj.name} is '${escapeSqlString(newObj.description)}';`);
         return res;
     }
 

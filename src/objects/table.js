@@ -3,7 +3,7 @@ import { readFile } from 'fs/promises';
 import modulePg from 'pg';
 const { Client } = modulePg;
 
-import { isEmpty, dirJoin } from './util.js';
+import { isEmpty, dirJoin, escapeSqlString, quoteIdentifier } from './util.js';
 import { Dbo } from '../dbo.js';
 
 // eslint-disable-next-line
@@ -18,10 +18,11 @@ const refColsSql = await readFile(dirJoin(import.meta.url,'../sql/table-referenc
  * @property {string} datatype_full - полностью тип данных datatype(datatype_length)
  * @property {boolean} required - признак обязательности
  * @property {string} default_value - значение по-умолчанию
+ * @property {string} generated_expr - выражение генерации колонки (GENERATED ALWAYS AS ... STORED)
  * @property {string} comment - описание
  * @property {string} fk_tablename - имя таблицы со схемой, на которую ссылается колонка
  * @property {number} column_id - порядковый номер колонки в таблице
- * @property {string} identity - способ генерации следующего значения
+ * @property {string} identity - способ генерации следующего значения (a - always, d - by default)
  * @property {string} tableName - имя таблицы (со схемой)
  */
 
@@ -114,7 +115,7 @@ function addTable(table, columnsScript = null) {
     }
     script += ';';
     if (table.comment) {
-        script += `comment on table ${table.schema}.${table.tablename} is '${table.comment}';`;
+        script += `comment on table ${table.schema}.${table.tablename} is '${escapeSqlString(table.comment)}';`;
     }
     return script;
 }
@@ -124,8 +125,12 @@ function updTable(tableNew, tableOld) {
     if (tableOld && tableOld.tablename !== tableNew.tablename) {
         script += `alter table ${tableOld.schema}.${tableOld.tablename} rename to ${tableNew.tablename};`;
     }
-    if (tableOld.comment !== tableNew.comment) {
-        script += `comment on table ${tableNew.schema}.${tableNew.tablename} is '${tableNew.comment}';`;
+    if ((tableOld.comment ?? null) !== (tableNew.comment ?? null)) {
+        if (tableNew.comment) {
+            script += `comment on table ${tableNew.schema}.${tableNew.tablename} is '${escapeSqlString(tableNew.comment)}';`;
+        } else {
+            script += `comment on table ${tableNew.schema}.${tableNew.tablename} is null;`;
+        }
     }
     return script;
 }
@@ -152,15 +157,20 @@ function addColumn(column, createTableMode = false) {
     } else {
         script.main = `alter table ${column.tableName} add column ${column.name} ${column.datatype}${((column.datatype_length) ? `(${column.datatype_length})` : '')}`;
     }
-    if (column.default_value) script.main += ` default ${column.default_value}`;
-    if (column.required) script.setNotNull = `alter table ${column.tableName} alter column ${column.name} set not null;`;
-    if ('identity' in column && !isEmpty(column.identity)) {
-        const _identity = (column.identity === 'a') ? 'always' : 'by default';
+    const generatedExpr = isEmpty(column.generated_expr) ? null : column.generated_expr;
+    const identity = isEmpty(column.identity) ? null : column.identity;
+    if (generatedExpr) {
+        script.main += ` generated always as (${generatedExpr}) stored`;
+    } else if (identity) {
+        const _identity = (identity === 'a') ? 'always' : 'by default';
         script.main += ` generated ${_identity} as identity`;
+    } else if (column.default_value) {
+        script.main += ` default ${column.default_value}`;
     }
+    if (column.required) script.setNotNull = `alter table ${column.tableName} alter column ${column.name} set not null;`;
     if (!createTableMode) script.main += ';';
     if (column.comment) {
-        script.comment = `comment on column ${column.tableName}.${column.name} is '${column.comment}';`;
+        script.comment = `comment on column ${column.tableName}.${column.name} is '${escapeSqlString(column.comment)}';`;
     }
     return script;
 }
@@ -187,13 +197,22 @@ function addColumn(column, createTableMode = false) {
 function updColumn(columnNew, columnOld) {
     const table = columnNew.tableName;
     const script = {};
+    const generatedExprOld = isEmpty(columnOld.generated_expr) ? null : columnOld.generated_expr;
+    const generatedExprNew = isEmpty(columnNew.generated_expr) ? null : columnNew.generated_expr;
+    // Для PostgreSQL ниже 17 версии нет ALTER COLUMN ... SET EXPRESSION AS / DROP EXPRESSION,
+    // поэтому добавление GENERATED-выражения существующей колонке, изменение или удаление её выражения
+    // не поддерживаются автоматически. При переходе на PostgreSQL 17+ эту проверку можно убрать
+    // (или заменить на ALTER COLUMN ... SET EXPRESSION AS / DROP EXPRESSION).
+    if (generatedExprOld !== generatedExprNew) {
+        throw new Error(`Колонка [${table}.${columnNew.name}]: преобразование существующей колонки в GENERATED-колонку, изменение или удаление её GENERATED-выражения не поддерживается автоматически. Выполните изменение в скрипте миграции с блоком --[block]{"event":"run","when":"before"} до сравнения объектов.`);
+    }
     if (columnOld.name !== columnNew.name) {
         script.rename = `alter table ${table} rename column ${columnOld.name} to ${columnNew.name};`;
     }
     if (columnOld.datatype !== columnNew.datatype || (columnOld.datatype_length ?? null) !== (columnNew.datatype_length ?? null)) {
         script.datatype = `alter table ${table} alter column ${columnNew.name} type ${columnNew.datatype}${((columnNew.datatype_length) ? `(${columnNew.datatype_length})` : '')};`;
     }
-    if ((columnOld.default_value ?? null) !== (columnNew.default_value ?? null)) {
+    if (generatedExprNew === null && (columnOld.default_value ?? null) !== (columnNew.default_value ?? null)) {
         if (columnNew.default_value) {
             script.default = `alter table ${table} alter column ${columnNew.name} set default ${columnNew.default_value}::${columnNew.datatype};`;
         } else {
@@ -207,20 +226,25 @@ function updColumn(columnNew, columnOld) {
             script.dropNotNull = `alter table ${table} alter column ${columnNew.name} drop not null;`;
         }
     }
-    if ('identity' in columnOld && 'identity' in columnNew && (columnOld.identity ?? null) !== (columnNew.identity ?? null)) {
-        if (isEmpty(columnNew.identity)) {
-            script.identity += `alter table ${table} alter column ${columnNew.name} drop identity if exists;`;
+    const identityOld = isEmpty(columnOld.identity) ? null : columnOld.identity;
+    const identityNew = isEmpty(columnNew.identity) ? null : columnNew.identity;
+    if (identityOld !== identityNew) {
+        if (identityNew === null) {
+            script.identity = `alter table ${table} alter column ${columnNew.name} drop identity if exists;`;
+        } else if (identityOld === null) {
+            const _identity = (identityNew === 'a') ? 'always' : 'by default';
+            script.identity = `alter table ${table} alter column ${columnNew.name} add generated ${_identity} as identity;`;
         } else {
-            const _identity = (columnNew.identity === 'a') ? 'always' : 'by default';
-            if (isEmpty(columnOld.identity)) {
-                script.identity = `alter table ${table} alter column ${columnNew.name} add generated ${_identity} as identity;`;
-            } else {
-                script.identity = `alter table ${table} alter column ${columnNew.name} set generated ${_identity};`;
-            }
+            const _identity = (identityNew === 'a') ? 'always' : 'by default';
+            script.identity = `alter table ${table} alter column ${columnNew.name} set generated ${_identity};`;
         }
     }
     if ((columnOld.comment ?? null) !== (columnNew.comment ?? null)) {
-        script.comment = `comment on column ${table}.${columnNew.name} is '${columnNew.comment}';`;
+        if (columnNew.comment) {
+            script.comment = `comment on column ${table}.${columnNew.name} is '${escapeSqlString(columnNew.comment)}';`;
+        } else {
+            script.comment = `comment on column ${table}.${columnNew.name} is null;`;
+        }
     }
     return script;
 }
@@ -280,8 +304,8 @@ function constraintExpr(constraint) {
  * @returns {string}
  */
 function addConstraint(constraint, simple = false) {
-    let script = `alter table ${constraint.tableName} add constraint ${constraint.name} ${simple ? constraint.definition : constraintExpr(constraint)};`;
-    if (constraint.comment) script += `comment on constraint ${constraint.name} on ${constraint.tableName} is '${constraint.comment}'`;
+    let script = `alter table ${constraint.tableName} add constraint ${quoteIdentifier(constraint.name)} ${simple ? constraint.definition : constraintExpr(constraint)};`;
+    if (constraint.comment) script += `comment on constraint ${quoteIdentifier(constraint.name)} on ${constraint.tableName} is '${escapeSqlString(constraint.comment)}'`;
     return script;
 }
 
@@ -291,7 +315,7 @@ function addConstraint(constraint, simple = false) {
  * @returns {string}
  */
 function delConstraint(constraint) {
-    return `alter table ${constraint.tableName} drop constraint if exists ${constraint.name};`;
+    return `alter table ${constraint.tableName} drop constraint if exists ${quoteIdentifier(constraint.name)};`;
 }
 
 /**
@@ -304,7 +328,7 @@ function delConstraint(constraint) {
 function updConstraint(constraintNew, constraintOld, simple = false) {
     const table = constraintNew.tableName;
     if (constraintNew.type === constraintOld.type && constraintNew.type === 'p' && constraintNew.name !== constraintOld.name) {
-        return `alter table ${table} rename constraint ${constraintOld.name} to ${constraintNew.name};`;
+        return `alter table ${table} rename constraint ${quoteIdentifier(constraintOld.name)} to ${quoteIdentifier(constraintNew.name)};`;
     }
     return delConstraint(constraintOld) + addConstraint(constraintNew, simple);
 }
